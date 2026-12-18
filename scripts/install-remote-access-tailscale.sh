@@ -137,14 +137,12 @@ wait_tailscale_online() {
 
   while [ "$i" -lt 60 ]; do
     ts_ip="$(tailscale ip -4 2>/dev/null | head -n 1 || true)"
-    ts_status="$(tailscale status 2>/dev/null || true)"
-    self_line="$(printf '%s\n' "$ts_status" | grep -i "[[:space:]]${TS_HOSTNAME}[[:space:]]" | head -n 1 || true)"
-
-    if [ -n "$ts_ip" ]; then
-      if [ -z "$self_line" ] || ! printf '%s\n' "$self_line" | grep -qi 'offline'; then
-        echo "[OK] Tailscale IPv4: $ts_ip"
-        return 0
-      fi
+    ts_status="$(tailscale status --json 2>/dev/null)" || ts_status=''
+    ts_backend="$(printf '%s\n' "$ts_status" | jsonfilter -e '@.BackendState' 2>/dev/null)" || ts_backend=''
+    ts_online="$(printf '%s\n' "$ts_status" | jsonfilter -e '@.Self.Online' 2>/dev/null)" || ts_online=''
+    if [ "$ts_backend" = "Running" ] && [ "$ts_online" = "true" ] && [ -n "$ts_ip" ]; then
+      echo "[OK] Tailscale IPv4: $ts_ip"
+      return 0
     fi
 
     i=$((i + 1))
@@ -257,6 +255,7 @@ pkg_install_one kmod-tun
 # compatibility commands that tailscaled expects when managing firewall state.
 pkg_install_one iptables-nft
 pkg_install_one ip6tables-nft
+pkg_install_one jsonfilter
 pkg_install_one tailscale
 
 if [ ! -x /etc/init.d/tailscale ]; then
