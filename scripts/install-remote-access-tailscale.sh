@@ -129,6 +129,16 @@ tailscale_status_safe() {
   tailscale status 2>/dev/null || true
 }
 
+tailscale_existing_identity() {
+  ts_identity_status="$(tailscale status --json 2>/dev/null)" || return 2
+  ts_identity_backend="$(printf '%s\n' "$ts_identity_status" | jsonfilter -e '@.BackendState' 2>/dev/null)" || return 2
+  case "$ts_identity_backend" in
+    Running) return 0 ;;
+    NeedsLogin|NoState) return 1 ;;
+    *) return 2 ;;
+  esac
+}
+
 wait_tailscale_online() {
   i=0
 
@@ -137,14 +147,12 @@ wait_tailscale_online() {
 
   while [ "$i" -lt 60 ]; do
     ts_ip="$(tailscale ip -4 2>/dev/null | head -n 1 || true)"
-    ts_status="$(tailscale status 2>/dev/null || true)"
-    self_line="$(printf '%s\n' "$ts_status" | grep -i "[[:space:]]${TS_HOSTNAME}[[:space:]]" | head -n 1 || true)"
-
-    if [ -n "$ts_ip" ]; then
-      if [ -z "$self_line" ] || ! printf '%s\n' "$self_line" | grep -qi 'offline'; then
-        echo "[OK] Tailscale IPv4: $ts_ip"
-        return 0
-      fi
+    ts_status="$(tailscale status --json 2>/dev/null)" || ts_status=''
+    ts_backend="$(printf '%s\n' "$ts_status" | jsonfilter -e '@.BackendState' 2>/dev/null)" || ts_backend=''
+    ts_online="$(printf '%s\n' "$ts_status" | jsonfilter -e '@.Self.Online' 2>/dev/null)" || ts_online=''
+    if [ "$ts_backend" = "Running" ] && [ "$ts_online" = "true" ] && [ -n "$ts_ip" ]; then
+      echo "[OK] Tailscale IPv4: $ts_ip"
+      return 0
     fi
 
     i=$((i + 1))
@@ -181,10 +189,21 @@ run_tailscale_up() {
 
   tmp="/tmp/tailscale-up.$$"
 
+  if tailscale_existing_identity; then
+    echo "[OK] Existing Tailscale identity retained; skipping authorization."
+    return 0
+  else
+    ts_identity_rc=$?
+    if [ "$ts_identity_rc" -ne 1 ]; then
+      echo "[ERROR] Tailscale identity state is uncertain; refusing reauthorization."
+      return 1
+    fi
+  fi
+
   if [ -n "$TS_AUTHKEY" ]; then
     echo "[INFO] Using provided Tailscale auth key. The key will not be printed."
     if tailscale up --authkey="$TS_AUTHKEY" --accept-dns=false --ssh=false --hostname="$TS_HOSTNAME" >"$tmp" 2>&1; then
-      cat "$tmp"
+      sed 's/tskey-[^[:space:]]*/tskey-***MASKED***/g' "$tmp"
       rm -f "$tmp"
       return 0
     fi
@@ -192,7 +211,7 @@ run_tailscale_up() {
     echo "[INFO] No Tailscale auth key provided."
     echo "[INFO] Tailscale will print an auth URL. Open it in browser and approve this router."
     if tailscale up --accept-dns=false --ssh=false --hostname="$TS_HOSTNAME" >"$tmp" 2>&1; then
-      cat "$tmp"
+      sed 's/tskey-[^[:space:]]*/tskey-***MASKED***/g' "$tmp"
       rm -f "$tmp"
       return 0
     fi
@@ -257,6 +276,7 @@ pkg_install_one kmod-tun
 # compatibility commands that tailscaled expects when managing firewall state.
 pkg_install_one iptables-nft
 pkg_install_one ip6tables-nft
+pkg_install_one jsonfilter
 pkg_install_one tailscale
 
 if [ ! -x /etc/init.d/tailscale ]; then
@@ -269,11 +289,12 @@ stop_orphan_singbox_for_tailscale
 echo
 echo "[STEP] Enabling and starting Tailscale service..."
 /etc/init.d/tailscale enable || true
-/etc/init.d/tailscale restart || true
+if ! pidof tailscaled >/dev/null 2>&1; then
+  /etc/init.d/tailscale start
+  sleep 5
+fi
 
-sleep 5
-
-if ! pgrep -af tailscaled >/dev/null 2>&1; then
+if ! pidof tailscaled >/dev/null 2>&1; then
   echo "[ERROR] tailscaled is not running."
   echo "[INFO] Check logs:"
   echo "logread | grep -i tailscale | tail -n 120"
@@ -305,5 +326,4 @@ echo "  http://$TAILSCALE_IP:9090/  # YACD / sing-box API, if enabled"
 echo
 echo "[SECURITY] No WAN ports were opened."
 echo "[SECURITY] Keep SSH/LuCI closed from WAN; use Tailscale IP for remote access."
-echo "[WARN] Podkop/sing-box may have been stopped to restore remote access."
-echo "[WARN] Do not start Podkop back until routing exclusions are checked."
+echo "[INFO] Podkop/sing-box runtime was left untouched."

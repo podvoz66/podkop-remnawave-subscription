@@ -746,7 +746,7 @@ preflight() {
   podkop_state="$(service_state podkop)"
   tailscale_state="$(service_state tailscale)"
 
-  if pgrep -x sing-box >/dev/null 2>&1; then
+  if pidof sing-box >/dev/null 2>&1; then
     singbox_state="running"
   elif command -v sing-box >/dev/null 2>&1; then
     singbox_state="installed/not-running"
@@ -878,7 +878,9 @@ install_dependencies() {
   if [ "$INSTALL_RU_LOCALE" = "1" ]; then
     pkg_install_repo luci-i18n-base-ru 0
     pkg_install_repo luci-i18n-firewall-ru 0
-    pkg_install_repo luci-i18n-opkg-ru 0
+    if [ "$PKG" = "opkg" ]; then
+      pkg_install_repo luci-i18n-opkg-ru 0
+    fi
   else
     info "INSTALL_RU_LOCALE=0. Skipping Russian LuCI locale packages."
   fi
@@ -887,7 +889,7 @@ install_dependencies() {
 
 observe_singbox_for_tailscale() {
   step "Observe sing-box before Tailscale"
-  if pgrep -x sing-box >/dev/null 2>&1; then
+  if pidof sing-box >/dev/null 2>&1; then
     info "sing-box is running and will not be stopped or killed."
   else
     info "No sing-box process found."
@@ -940,6 +942,16 @@ tailscale_diagnostics() {
   fi
 }
 
+tailscale_existing_identity() {
+  ts_identity_status="$(tailscale status --json 2>/dev/null)" || return 2
+  ts_identity_backend="$(printf '%s\n' "$ts_identity_status" | jsonfilter -e '@.BackendState' 2>/dev/null)" || return 2
+  case "$ts_identity_backend" in
+    Running) return 0 ;;
+    NeedsLogin|NoState) return 1 ;;
+    *) return 2 ;;
+  esac
+}
+
 wait_tailscale_online() {
   i=0
 
@@ -947,14 +959,12 @@ wait_tailscale_online() {
 
   while [ "$i" -lt 60 ]; do
     TAILSCALE_IP="$(tailscale ip -4 2>/dev/null | head -n 1 || true)"
-    ts_status="$(tailscale status 2>/dev/null || true)"
-    self_line="$(printf '%s\n' "$ts_status" | grep -i "[[:space:]]${TAILSCALE_HOSTNAME_SAFE}[[:space:]]" | head -n 1 || true)"
-
-    if [ -n "$TAILSCALE_IP" ]; then
-      if [ -z "$self_line" ] || ! printf '%s\n' "$self_line" | grep -qi 'offline'; then
-        echo "[OK] Tailscale IPv4: $TAILSCALE_IP"
-        return 0
-      fi
+    ts_status="$(tailscale status --json 2>/dev/null)" || ts_status=''
+    ts_backend="$(printf '%s\n' "$ts_status" | jsonfilter -e '@.BackendState' 2>/dev/null)" || ts_backend=''
+    ts_online="$(printf '%s\n' "$ts_status" | jsonfilter -e '@.Self.Online' 2>/dev/null)" || ts_online=''
+    if [ "$ts_backend" = "Running" ] && [ "$ts_online" = "true" ] && [ -n "$TAILSCALE_IP" ]; then
+      echo "[OK] Tailscale IPv4: $TAILSCALE_IP"
+      return 0
     fi
 
     i=$((i + 1))
@@ -978,6 +988,17 @@ run_tailscale_up() {
       echo "[DRY_RUN] tailscale up --accept-dns=false --ssh=false --hostname=$TAILSCALE_HOSTNAME_SAFE"
     fi
     return 0
+  fi
+
+  if tailscale_existing_identity; then
+    echo "[OK] Existing Tailscale identity retained; skipping authorization."
+    return 0
+  else
+    ts_identity_rc=$?
+    if [ "$ts_identity_rc" -ne 1 ]; then
+      echo "[ERROR] Tailscale identity state is uncertain; refusing reauthorization."
+      return 1
+    fi
   fi
 
   if [ -n "${TAILSCALE_AUTHKEY:-}" ]; then
@@ -1019,10 +1040,12 @@ setup_tailscale() {
   observe_singbox_for_tailscale
 
   run_cmd /etc/init.d/tailscale enable || true
-  run_cmd /etc/init.d/tailscale restart || true
-  sleep 5
+  if is_dry_run || ! pidof tailscaled >/dev/null 2>&1; then
+    run_cmd /etc/init.d/tailscale start
+    sleep 5
+  fi
 
-  if ! is_dry_run && ! pgrep -af tailscaled >/dev/null 2>&1; then
+  if ! is_dry_run && ! pidof tailscaled >/dev/null 2>&1; then
     err "tailscaled is not running."
     tailscale_diagnostics
     exit 1
@@ -1487,7 +1510,7 @@ final_report() {
     rm -f /tmp/bootstrap-podkop-status.$$
   fi
 
-  if pgrep -x sing-box >/dev/null 2>&1; then
+  if pidof sing-box >/dev/null 2>&1; then
     singbox_final="running"
   elif command -v sing-box >/dev/null 2>&1; then
     singbox_final="installed/not-running"
