@@ -22,7 +22,8 @@ for script in bootstrap-openwrt-router.sh install-remote-access-tailscale.sh; do
       esac
     }
     jsonfilter() {
-      cat >/dev/null
+      input="$(cat)"
+      [ "$input" = fixture ] || return 1
       [ "$CASE" != invalid_json ] || return 1
       case "$2" in
         '@.BackendState') case "$CASE" in needs_login) echo NeedsLogin ;; starting) echo Starting ;; *) echo Running ;; esac ;;
