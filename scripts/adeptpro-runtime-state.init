@@ -1,6 +1,10 @@
 #!/bin/sh /etc/rc.common
-
-START=98
-start() {
-  /usr/libexec/adeptpro-runtime-state.sh &
+START=99
+STOP=10
+USE_PROCD=1
+start_service() {
+  procd_open_instance
+  procd_set_param command /usr/libexec/adeptpro-watch.sh daemon
+  procd_set_param respawn 3600 5 5
+  procd_close_instance
 }

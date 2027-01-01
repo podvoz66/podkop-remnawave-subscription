@@ -21,12 +21,20 @@ for script_name in \
   update-podkop-from-remnawave.guard.sh \
   podkop-all-lists-guard.sh \
   install-tailscale-direct-access.sh \
+  adeptpro-watch.sh \
   adeptpro-runtime-state.sh \
   adeptpro-runtime-state.init \
   adeptpro-postboot.sh \
   adeptpro-postboot.init; do
+  sh -n "$REPOSITORY_ROOT/scripts/$script_name"
   cp "$REPOSITORY_ROOT/scripts/$script_name" "$release_root/openwrt/v1/scripts/$script_name"
 done
+bundle=$(cd "$release_root/openwrt/v1/scripts" && LC_ALL=C sha256sum ./*.sh ./*.init | LC_ALL=C sort | sha256sum | awk '{print $1}')
+entry="$release_root/openwrt/v1/bootstrap.sh"
+grep -q '@ROUTER_BUNDLE_SHA256@' "$entry"
+sed -i "s/@ROUTER_BUNDLE_SHA256@/$bundle/g" "$entry"
+sh -n "$entry"
+(cd "$release_root/openwrt/v1" && sha256sum bootstrap.sh scripts/* > SHA256SUMS && sha256sum -c SHA256SUMS)
 printf 'OK\n' > "$release_root/health.txt"
 
 ln -s "$release_root" "$SERVER_ROOT/.current.$release_id"

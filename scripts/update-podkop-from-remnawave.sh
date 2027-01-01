@@ -1,7 +1,9 @@
 #!/bin/sh
 set -eu
+# ADEPT_VALIDATOR_V1
+umask 077
 
-CONF='/etc/podkop-remnawave/subscription.conf'
+CONF="${ADEPT_CANDIDATE:-/etc/podkop-remnawave/subscription.conf}"
 PENDING_RUNTIME_RELOAD='/etc/podkop-remnawave/pending-runtime-reload'
 
 if [ ! -f "$CONF" ]; then
@@ -10,7 +12,9 @@ if [ ! -f "$CONF" ]; then
   exit 1
 fi
 
-. "$CONF"
+SUB_URL=$(sed -n "s/^SUB_URL='\\([^']*\\)'$/\\1/p" "$CONF")
+case "$SUB_URL" in https://?*) ;; *) echo "Invalid HTTPS subscription"; exit 1;; esac
+case "$SUB_URL" in *[[:space:]]*|*'"'*|*'\'*) exit 1;; esac
 
 if [ -z "${SUB_URL:-}" ]; then
   echo "[ERROR] SUB_URL is empty in $CONF"
@@ -97,7 +101,10 @@ collect_manual_links() {
     return 0
   fi
 
-  uci -q get "${UCI_CFG}.${sec}.urltest_proxy_links" 2>/dev/null \
+  {
+    uci -q get "${UCI_CFG}.${sec}.urltest_proxy_links" 2>/dev/null || :
+    uci -q get "${UCI_CFG}.${sec}.proxy_string" 2>/dev/null || :
+  } \
     | tr ' ' '\n' \
     | grep -E "^${LINK_SCHEMES}://" \
     | while IFS= read -r link; do
@@ -124,8 +131,10 @@ write_urltest_section() {
 
   echo "set ${UCI_CFG}.${sec}.connection_type='proxy'"
   echo "set ${UCI_CFG}.${sec}.proxy_config_type='urltest'"
-  echo "del ${UCI_CFG}.${sec}.proxy_string"
-  echo "del ${UCI_CFG}.${sec}.urltest_proxy_links"
+  uci -q get "${UCI_CFG}.${sec}.proxy_string" >/dev/null 2>&1 &&
+    echo "del ${UCI_CFG}.${sec}.proxy_string"
+  uci -q get "${UCI_CFG}.${sec}.urltest_proxy_links" >/dev/null 2>&1 &&
+    echo "del ${UCI_CFG}.${sec}.urltest_proxy_links"
 
   if [ -s "$keep_file" ]; then
     while IFS= read -r link; do
@@ -151,13 +160,16 @@ write_urltest_section() {
 
 echo "[INFO] Downloading Remnawave subscription..."
 
-curl -fsSL \
+if [ -n "${ADEPT_INPUT:-}" ]; then
+  cp "$ADEPT_INPUT" "$TMP_SUB"
+else
+printf 'url = "%s"\n' "$SUB_URL" | curl -K - --proto '=https' --proto-redir '=https' --max-filesize 2097152 -fsSL \
   --connect-timeout "$TIMEOUT" \
   --max-time "$TIMEOUT" \
   -H "User-Agent: $UA" \
   -H "Accept: */*" \
-  "$SUB_URL" \
   -o "$TMP_SUB"
+fi
 
 if grep -Eq "${LINK_SCHEMES}://" "$TMP_SUB"; then
   cp "$TMP_SUB" "$TMP_TXT"
@@ -170,9 +182,20 @@ else
   fi
 fi
 
-grep -Eo "${LINK_SCHEMES}://[^[:space:]]+" "$TMP_TXT" \
-  | normalize_links \
-  > "$TMP_ALL" || true
+tr -d '\r' < "$TMP_TXT" | sed '/^[[:space:]]*$/d' > "$TMP_ALL"
+if grep -Ev "^${LINK_SCHEMES}://[^[:space:]'\"]+$" "$TMP_ALL" | grep -q .; then
+  echo "[ERROR] Unsupported or malformed subscription record"
+  exit 1
+fi
+if ! awk '
+  /^ss:\/\// { if(length($0)<12) exit 1; next }
+  { if ($0 !~ /:\/\/[^@]+@[^\/?#]+:[0-9]+([\/?#]|$)/) exit 1 }
+' "$TMP_ALL"; then
+  echo "[ERROR] Incomplete connection record"
+  exit 1
+fi
+normalize_links < "$TMP_ALL" > "$TMP_TXT"
+cp "$TMP_TXT" "$TMP_ALL"
 
 if [ ! -s "$TMP_ALL" ]; then
   echo "[ERROR] No supported proxy links found in subscription."
@@ -187,6 +210,13 @@ if grep -Eq '@0\.0\.0\.0:1|00000000-0000-0000-0000-000000000000|App%20not%20supp
   echo "[ERROR] Fix Remnawave user/squad/hosts/HWID/subscription settings first, then rerun."
   exit 1
 fi
+
+if [ -n "${ADEPT_VALIDATE:-}" ]; then
+  cp "$TMP_ALL" "$ADEPT_VALIDATE"
+  exit 0
+fi
+exec 8>/var/lock/adeptpro-router.lock
+flock -n 8 || { echo "Router update busy"; exit 1; }
 
 USA_EXISTS=0
 if section_exists "$USA_SEC"; then
@@ -259,6 +289,15 @@ fi
   fi
 
   write_urltest_section "$MAIN_SEC" "$TMP_MAIN_KEEP" "$TMP_MAIN_SRC"
+  if [ "${ROUTER_PROFILE:-preserve}" = new ]; then
+    current_lists="$(uci -q get podkop.main.community_lists || :)"
+    for list in russia_inside discord meta twitter telegram google_ai roblox; do
+      case " $current_lists " in
+        *" $list "*) ;;
+        *) echo "add_list podkop.main.community_lists='$list'";;
+      esac
+    done
+  fi
 
   if [ "$USA_EXISTS" -eq 1 ]; then
     if [ "$USA_RW_COUNT" -gt 0 ] || [ "$USA_MANUAL_COUNT" -gt 0 ]; then
@@ -309,7 +348,20 @@ else
   cp /etc/config/podkop "$BACKUP"
   echo "[INFO] Backup saved: $BACKUP"
 
-  uci -q batch < "$TMP_UCI"
+  if ! uci -q show "$UCI_CFG" | cmp -s - "$TMP_CANDIDATE_DIR/current.state"; then
+    echo "Concurrent change before commit"
+    exit 1
+  fi
+  # Install the exact isolated candidate. Avoid partially applied live batch edits.
+  staged="/etc/config/.adeptpro-podkop.$$"
+  cp "$TMP_CANDIDATE_DIR/podkop" "$staged"
+  chmod 600 "$staged"
+  if ! cmp -s /etc/config/podkop "$BACKUP" || [ -n "$(uci changes podkop)" ]; then
+    rm -f "$staged"
+    echo "Concurrent change; aborting"
+    exit 1
+  fi
+  mv -f "$staged" /etc/config/podkop
   mkdir -p "$(dirname "$PENDING_RUNTIME_RELOAD")"
   config_hash="$(uci -q show "$UCI_CFG" | sha256sum | awk '{print $1}')"
   marker_tmp="${PENDING_RUNTIME_RELOAD}.tmp.$$"
