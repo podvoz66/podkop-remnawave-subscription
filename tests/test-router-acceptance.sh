@@ -21,6 +21,17 @@ printf 'vless://test@proxy.invalid:443\n' > "$tmp/in"
 echo "SUB_URL='http://example.invalid/s'" > "$tmp/conf"
 check no
 echo SUBSCRIPTION_CASES_OK
+echo "SUB_URL='https://example.invalid/feed'" > "$tmp/conf"
+awk 'BEGIN{for(i=1;i<=8;i++)printf "%s%s://test@host.invalid:%d",(i==1?"":"\n"),(i<=5?"vless":"hysteria2"),440+i}' > "$tmp/in"
+check yes
+[ "$(wc -l < "$tmp/out")" -eq 8 ]
+[ "$(grep -c '^vless:' "$tmp/out")" -eq 5 ]
+[ "$(grep -c '^hysteria2:' "$tmp/out")" -eq 3 ]
+base64 "$tmp/in" > "$tmp/encoded"; mv "$tmp/encoded" "$tmp/in"
+check yes
+[ "$(wc -l < "$tmp/out")" -eq 8 ]
+grep -q ':448$' "$tmp/out"
+echo FINAL_RECORD_OK
 # Exercise real transitions with mocked hardware. No host service is invoked.
 sed '/^case .*1:-/,$d' scripts/adeptpro-watch.sh > "$tmp/functions"
 . "$tmp/functions"

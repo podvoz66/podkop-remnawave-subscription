@@ -107,7 +107,7 @@ collect_manual_links() {
   } \
     | tr ' ' '\n' \
     | grep -E "^${LINK_SCHEMES}://" \
-    | while IFS= read -r link; do
+    | while IFS= read -r link || [ -n "$link" ]; do
         [ -n "$link" ] || continue
 
         if is_managed_link "$link"; then
@@ -137,7 +137,7 @@ write_urltest_section() {
     echo "del ${UCI_CFG}.${sec}.urltest_proxy_links"
 
   if [ -s "$keep_file" ]; then
-    while IFS= read -r link; do
+    while IFS= read -r link || [ -n "$link" ]; do
       [ -n "$link" ] || continue
       esc="$(printf "%s" "$link" | sed "s/'/'\\\\''/g")"
       echo "add_list ${UCI_CFG}.${sec}.urltest_proxy_links='${esc}'"
@@ -145,7 +145,7 @@ write_urltest_section() {
   fi
 
   if [ -s "$managed_src_file" ]; then
-    while IFS= read -r link; do
+    while IFS= read -r link || [ -n "$link" ]; do
       [ -n "$link" ] || continue
       marked="$(mark_managed_link "$link")"
       esc="$(printf "%s" "$marked" | sed "s/'/'\\\\''/g")"
@@ -182,7 +182,8 @@ else
   fi
 fi
 
-tr -d '\r' < "$TMP_TXT" | sed '/^[[:space:]]*$/d' > "$TMP_ALL"
+# A final record is valid even when the response has no trailing newline.
+awk '{sub(/\r$/, "")} NF {print $0}' "$TMP_TXT" > "$TMP_ALL"
 if grep -Ev "^${LINK_SCHEMES}://[^[:space:]'\"]+$" "$TMP_ALL" | grep -q .; then
   echo "[ERROR] Unsupported or malformed subscription record"
   exit 1
@@ -238,6 +239,12 @@ TROJAN_COUNT="$(grep -c '^trojan://' "$TMP_ALL" 2>/dev/null || true)"
 HY2_COUNT="$(grep -cE '^(hysteria2|hy2)://' "$TMP_ALL" 2>/dev/null || true)"
 MAIN_RW_COUNT="$(wc -l < "$TMP_MAIN_SRC" | tr -d ' ')"
 USA_RW_COUNT="$(wc -l < "$TMP_USA_SRC" | tr -d ' ')"
+
+if [ "$ALL_COUNT" -ne "$((VLESS_COUNT + SS_COUNT + TROJAN_COUNT + HY2_COUNT))" ] ||
+   [ "$ALL_COUNT" -ne "$((MAIN_RW_COUNT + USA_RW_COUNT))" ]; then
+  echo "[ERROR] Subscription count mismatch; refusing to write UCI."
+  exit 1
+fi
 
 echo "[INFO] Found subscription links total: $ALL_COUNT"
 echo "[INFO] Found VLESS links: $VLESS_COUNT"
@@ -327,6 +334,17 @@ fi
 
 uci -q show "$UCI_CFG" > "$TMP_CANDIDATE_DIR/current.state"
 uci -c "$TMP_CANDIDATE_DIR" -t "$TMP_CANDIDATE_DIR/.uci" -q show "$UCI_CFG" > "$TMP_CANDIDATE_DIR/candidate.state"
+
+# Confirm UCI retained all managed and manual entries before touching the live file.
+verify_count() {
+  count=$(uci -c "$TMP_CANDIDATE_DIR" -t "$TMP_CANDIDATE_DIR/.uci" -q get "podkop.$1.urltest_proxy_links" |
+    tr ' ' '\n' | grep -Ec "^${LINK_SCHEMES}://" || :)
+  [ "$count" = "$2" ] || { echo "[ERROR] Candidate count mismatch in $1"; exit 1; }
+}
+verify_count main "$((MAIN_RW_COUNT + MAIN_MANUAL_COUNT))"
+if [ "$USA_EXISTS" -eq 1 ] && [ "$((USA_RW_COUNT + USA_MANUAL_COUNT))" -gt 0 ]; then
+  verify_count USA "$((USA_RW_COUNT + USA_MANUAL_COUNT))"
+fi
 
 if cmp -s "$TMP_CANDIDATE_DIR/current.state" "$TMP_CANDIDATE_DIR/candidate.state"; then
   RESTART_REQUIRED=NO
