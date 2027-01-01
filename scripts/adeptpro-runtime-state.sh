@@ -24,7 +24,16 @@ echo "$expected" | grep -Eq '^[0-9a-f]{64}$' || { log MALFORMED_MARKER; exit 1; 
 state=$(uci -q show podkop) || exit 1
 [ -n "$state" ]
 actual=$(printf '%s\n' "$state" | sha256sum | awk '{print $1}')
-[ "$actual" = "$expected" ] || { log CONFIG_HASH_MATCH=NO; exit 3; }
-log CONFIG_HASH_MATCH=YES
+if [ "$actual" = "$expected" ]; then
+  log CONFIG_HASH_MATCH=YES
+else
+  log CONFIG_HASH_MATCH=NO
+  # Legacy markers do not identify which field changed. Never rebaseline them blindly.
+  other=$(sed -n 's/^NON_LIST_HASH=//p' "$PENDING_MARKER")
+  [ "${#other}" -eq 64 ] || exit 3
+  current=$(printf '%s\n' "$state" | sed '/^podkop[.][^.]*[.]community_lists=/d' | sha256sum | awk '{print $1}')
+  [ "$current" = "$other" ] || exit 3
+  log ONLY_COMMUNITY_LISTS_CHANGED
+fi
 mv -f "$PENDING_MARKER" "$LAST_APPLIED_MARKER"
 log BOOT_CHECKS_PASSED

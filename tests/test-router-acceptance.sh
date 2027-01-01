@@ -114,3 +114,24 @@ echo MARKER_DRIFT_PRESERVED
 sh "$tmp/runtime" check
 [ -s "$tmp/last-applied-runtime" ]
 echo BOOT_GATE_OK
+# A change to LuCI lists alone can be accepted with a new marker.
+echo "CONFIG_HASH=$(echo old | sha256sum | cut -d' ' -f1)" > "$tmp/pending-runtime-reload"
+echo "NON_LIST_HASH=$(echo config | sha256sum | cut -d' ' -f1)" >> "$tmp/pending-runtime-reload"
+cp "$tmp/pending-runtime-reload" "$tmp/boot-marker"
+mock uci 'if [ "$1" != changes ]; then echo config; echo podkop.main.urltest_proxy_links=changed; fi'
+rc=0
+sh "$tmp/runtime" check || rc=$?
+[ "$rc" = 3 ] || exit 1
+mock uci 'if [ "$1" != changes ]; then echo config; echo podkop.main.community_lists=extra; fi'
+sh "$tmp/runtime" check
+[ ! -e "$tmp/pending-runtime-reload" ]
+echo LIST_ONLY_CHANGE_OK
+tags=$(awk 'BEGIN{for(i=1;i<=19;i++) print "main-" i "-out"}')
+api(){ echo "$1"; }
+jsonfilter(){ grep -q '^main-19-out/' && echo 200; }
+probe_members
+echo 19 > "$dir/member-next"
+probe_members
+tags=main-1-out
+if probe_members; then exit 1; fi
+echo DYNAMIC_GROUP_OK

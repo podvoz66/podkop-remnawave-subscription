@@ -363,10 +363,14 @@ else
   fi
   mv -f "$staged" /etc/config/podkop
   mkdir -p "$(dirname "$PENDING_RUNTIME_RELOAD")"
-  config_hash="$(uci -q show "$UCI_CFG" | sha256sum | awk '{print $1}')"
+  snapshot="$(uci -q show "$UCI_CFG")"
+  [ -n "$snapshot" ] || exit 1
+  policy_independent_hash="$(printf '%s\n' "$snapshot" | sed '/^podkop[.][^.]*[.]community_lists=/d' | sha256sum | awk '{print $1}')"
+  config_hash="$(printf '%s\n' "$snapshot" | sha256sum | awk '{print $1}')"
   marker_tmp="${PENDING_RUNTIME_RELOAD}.tmp.$$"
   {
     printf 'UPDATED_AT=%s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+    printf 'NON_LIST_HASH=%s\n' "$policy_independent_hash"
     printf 'CONFIG_HASH=%s\n' "$config_hash"
     printf 'RUNTIME_RELOAD_REQUIRED=YES\n'
   } > "$marker_tmp"

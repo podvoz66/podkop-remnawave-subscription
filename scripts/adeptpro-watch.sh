@@ -67,13 +67,27 @@ member_ok() {
   group=$(api main-urltest-out) || return 2
   tags=$(jsonfilter -s "$group" -e '@.all[*]') || return 2
   [ -n "$tags" ] || return 2
-  tested=0
-  for tag in $tags; do
+  probe_members
+}
+probe_members() {
+  # Bound outage latency by elapsed time. Resume from the next member on another round.
+  until_time=$(( $(clock) + 24 ))
+  start=$(cat "$dir/member-next" 2>/dev/null || echo 1)
+  case "$start" in ''|*[!0-9]*) start=1;; esac
+  printf '%s\n' "$tags" | grep -Ev '^main-[0-9]+-out$' | grep -q . && return 2
+  ordered=$(printf '%s\n' "$tags" | awk -v n="$start" 'NR<n {a[NR]=$0;next} {print} END{for(i=1;i<n && i<=NR;i++) print a[i]}')
+  total=$(printf '%s\n' "$tags" | wc -l)
+  [ "$start" -le "$total" ] || start=1
+  for tag in $ordered; do
     echo "$tag" | grep -Eq '^main-[0-9]+-out$' || return 2
-    [ "$tested" -lt 12 ] || return 2
-    tested=$((tested+1))
+    if [ "$(clock)" -ge "$until_time" ]; then
+      echo "$start" > "$dir/member-next"
+      event MEMBER_CHECK_INCOMPLETE
+      return 2
+    fi
+    start=$((start % total + 1))
     api "$tag/delay?timeout=4000&url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204" |
-      jsonfilter -e '@.delay' 2>/dev/null | grep -Eq '^[1-9][0-9]*$' && return 0
+      jsonfilter -e '@.delay' 2>/dev/null | grep -Eq '^[1-9][0-9]*$' && { rm -f "$dir/member-next"; return 0; }
   done
   return 1
 }
