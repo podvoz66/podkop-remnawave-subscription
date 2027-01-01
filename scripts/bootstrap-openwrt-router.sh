@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+umask 077
 
 # One-command OpenWrt bootstrap for Podkop + Remnawave subscription + Tailscale.
 # POSIX/ash-compatible for OpenWrt BusyBox.
@@ -129,39 +130,7 @@ sanitize_hostname() {
 }
 
 mask_url() {
-  url="$1"
-
-  case "$url" in
-    http://*/*|https://*/*)
-      scheme_host="$(printf '%s' "$url" | sed 's#^\(https\{0,1\}://[^/][^/]*\).*#\1#')"
-      token_path="$(printf '%s' "$url" | sed 's#^https\{0,1\}://[^/][^/]*/##')"
-      token="$(printf '%s' "$token_path" | cut -d '?' -f 1 | cut -d '#' -f 1 | cut -d '/' -f 1)"
-      ;;
-    http://*|https://*)
-      scheme_host="$url"
-      token=""
-      ;;
-    *)
-      scheme_host="URL"
-      token=""
-      ;;
-  esac
-
-  if [ -z "$token" ]; then
-    printf '%s/...\n' "$scheme_host"
-    return 0
-  fi
-
-  first="$(printf '%s' "$token" | cut -c 1-4)"
-  token_len="$(printf '%s' "$token" | wc -c | tr -d ' ')"
-
-  if [ "$token_len" -gt 8 ]; then
-    start_pos=$((token_len - 3))
-    last="$(printf '%s' "$token" | cut -c "$start_pos"-)"
-    printf '%s/%s***%s\n' "$scheme_host" "$first" "$last"
-  else
-    printf '%s/%s***\n' "$scheme_host" "$first"
-  fi
+  printf '%s\n' '[subscription hidden]'
 }
 
 validate_flag() {
@@ -210,9 +179,9 @@ validate_env() {
 
   if [ -n "${SUB_URL:-}" ]; then
     case "$SUB_URL" in
-      http://*|https://*) ;;
+      https://*) ;;
       *)
-        err "SUB_URL must start with http:// or https://."
+        err "SUB_URL must start with https://."
         exit 1
         ;;
     esac
@@ -223,7 +192,7 @@ is_valid_url() {
   value="$1"
 
   case "$value" in
-    http://*|https://*) return 0 ;;
+    https://*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -233,7 +202,7 @@ invalid_sub_url_message() {
 
   if [ "$attempts_left" -gt 0 ]; then
     err "Invalid Remnawave subscription URL."
-    err "URL must start with http:// or https://."
+    err "URL must start with https://."
     info "Please try again. Attempts left: $attempts_left"
   else
     warn "Remnawave subscription URL is still invalid after 3 attempts."
@@ -370,6 +339,7 @@ bootstrap_failed() {
 
 on_exit() {
   rc="$1"
+  [ -z "${STAGE:-}" ] || rm -rf "$STAGE"
 
   if [ -n "${PODKOP_TMP:-}" ] && [ -d "$PODKOP_TMP" ]; then
     rm -rf "$PODKOP_TMP"
@@ -408,7 +378,7 @@ load_existing_sub_url() {
   fi
 
   case "$sub_value" in
-    http://*|https://*) ;;
+    https://*) ;;
     *) return 1 ;;
   esac
 
@@ -416,6 +386,19 @@ load_existing_sub_url() {
   return 0
 }
 
+private_input() {
+  if [ -t 0 ]; then
+    saved_tty=$(stty -g) || return 1
+    trap 'stty "$saved_tty"; exit 1' INT TERM HUP
+    stty -echo || return 1
+  fi
+  IFS= read -r private_value || private_value=''
+  if [ -t 0 ]; then
+    stty "$saved_tty"
+    trap - INT TERM HUP
+    printf '\n' >&2
+  fi
+}
 prompt_startup_inputs() {
   if [ "$INTERACTIVE" != "1" ]; then
     info "INTERACTIVE=0. Using environment variables only."
@@ -467,7 +450,7 @@ prompt_startup_inputs() {
   else
     print_tailscale_key_prompt
     printf '%s' "Enter Tailscale auth key / Введите Tailscale auth key: "
-    IFS= read TAILSCALE_AUTHKEY || TAILSCALE_AUTHKEY=""
+    private_input; TAILSCALE_AUTHKEY=$private_value; unset private_value
     if [ -n "$TAILSCALE_AUTHKEY" ]; then
       TAILSCALE_AUTH_MODE="entered-key"
     else
@@ -483,7 +466,7 @@ prompt_startup_inputs() {
     sub_attempt=1
     while [ "$sub_attempt" -le 3 ]; do
       printf '%s' "Enter Remnawave subscription URL / Введите ссылку на подписку Remnawave: "
-      IFS= read SUB_URL || SUB_URL=""
+      private_input; SUB_URL=$private_value; unset private_value
 
       if [ -z "$SUB_URL" ]; then
         if load_existing_sub_url; then
@@ -658,6 +641,13 @@ pkg_remove() {
 fetch() {
   url="$1"
   out="$2"
+  case "$url" in
+    "$BASE_URL"/scripts/*)
+      if [ -n "${STAGE:-}" ] && [ -f "$STAGE/${url##*/}" ] && [ "$out" != "$STAGE/${url##*/}" ]; then
+        cp "$STAGE/${url##*/}" "$out.new" && mv -f "$out.new" "$out"
+        return $?
+      fi;;
+  esac
 
   if command -v curl >/dev/null 2>&1; then
     if is_dry_run; then
@@ -834,6 +824,7 @@ make_backup() {
     "$GUARD_URLS" \
     /usr/libexec/adeptpro-postboot.sh \
     /etc/init.d/adeptpro-postboot \
+    /usr/libexec/adeptpro-watch.sh \
     /usr/libexec/adeptpro-runtime-state.sh \
     /etc/init.d/adeptpro-runtime-state \
     /etc/crontabs/root
@@ -854,7 +845,9 @@ install_dependencies() {
 
   pkg_install_repo ca-bundle 0
   pkg_install_repo ca-certificates 0
-  pkg_install_repo curl 0
+  pkg_install_repo curl 1
+  command -v flock >/dev/null || pkg_install_repo flock 1
+  command -v dig >/dev/null || pkg_install_repo bind-dig 1
   pkg_install_repo jsonfilter 1
 
   if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
@@ -1179,7 +1172,7 @@ install_podkop_from_mirror() {
 
 prepare_podkop_if_required() {
   if [ -f /etc/config/podkop ] || [ -x /etc/init.d/podkop ]; then
-    [ "$UPDATE_PODKOP" = '1' ] && prepare_podkop_from_mirror
+    if [ "$UPDATE_PODKOP" = 1 ]; then prepare_podkop_from_mirror; fi
   else
     case "$INSTALL_PODKOP" in auto|1) prepare_podkop_from_mirror ;; esac
   fi
@@ -1386,6 +1379,11 @@ install_runtime_state_handler() {
   fi
 
   mkdir -p /usr/libexec
+  fetch "$BASE_URL/scripts/adeptpro-watch.sh" "$STAGE/watch"
+  sh -n "$STAGE/watch"
+  cp "$STAGE/watch" /usr/libexec/adeptpro-watch.sh.new
+  chmod 700 /usr/libexec/adeptpro-watch.sh.new
+  mv /usr/libexec/adeptpro-watch.sh.new /usr/libexec/adeptpro-watch.sh
   fetch "$RUNTIME_STATE_SCRIPT_URL" "$runtime_state_script"
   fetch "$RUNTIME_STATE_INIT_URL" "$runtime_state_init"
   chmod 700 "$runtime_state_script"
@@ -1407,8 +1405,7 @@ write_subscription_config() {
   fi
 
   if [ "$SUBSCRIPTION_SOURCE" = "existing" ]; then
-    info "Keeping existing subscription config: $(mask_url "$SUB_URL")"
-    return 0
+    info "Revalidating existing subscription"
   fi
 
   step "Write subscription config"
@@ -1426,8 +1423,8 @@ write_subscription_config() {
     printf "SUB_URL='"
     printf '%s' "$SUB_URL" | sed "s/'/'\\\\''/g"
     printf "'\n"
-  } > "$CONF"
-  chmod 600 "$CONF"
+  } > "$STAGE/subscription.conf"
+  chmod 600 "$STAGE/subscription.conf"
 }
 
 run_subscription_update() {
@@ -1436,9 +1433,8 @@ run_subscription_update() {
   fi
 
   if [ ! -f /etc/config/podkop ] && ! is_dry_run; then
-    warn "Podkop config is missing. Subscription updater cannot run."
-    SUB_IMPORT_COUNT="not-run"
-    return 0
+    err "Podkop config missing"
+    exit 1
   fi
 
   step "Import Remnawave subscription"
@@ -1449,7 +1445,7 @@ run_subscription_update() {
     return 0
   fi
 
-  if "$UPDATER" >"$LOG" 2>&1; then
+  if ADEPT_CANDIDATE="$STAGE/subscription.conf" ADEPT_INPUT="$STAGE/validated" "$UPDATER" >"$LOG" 2>&1; then
     sed 's#https\?://[^[:space:]]*#URL***MASKED***#g; s/tskey-[^[:space:]]*/tskey-***MASKED***/g' "$LOG"
   else
     err "Subscription update failed. Sanitized log follows:"
@@ -1458,7 +1454,7 @@ run_subscription_update() {
   fi
 
   SUB_IMPORT_COUNT="$(sed -n 's/^\[INFO\] Found subscription links total: //p' "$LOG" | tail -n 1)"
-  [ -n "$SUB_IMPORT_COUNT" ] || SUB_IMPORT_COUNT="unknown"
+  case "$SUB_IMPORT_COUNT" in ''|0|*[!0-9]*) err "Import count unavailable"; exit 1;; esac
 
   if grep -q 'Podkop/sing-box may have been stopped\|sing-box remained after Podkop stop' "$LOG" 2>/dev/null; then
     PODKOP_STOPPED_WARN=1
@@ -1469,24 +1465,64 @@ run_subscription_update() {
   fi
 }
 
-run_podkop_global_check() {
-  step "Podkop global runtime validation"
+stage_subscription() {
+  is_dry_run && return 0
+  [ -n "${SUB_URL:-}" ] || { err "Subscription required"; exit 1; }
+  case "$SUB_URL" in https://?*) ;; *) err "HTTPS subscription required"; exit 1;; esac
+  case "$SUB_URL" in *[[:space:]]*|*"'"*|*'"'*|*'\'*) err "Invalid subscription URL"; exit 1;; esac
+  STAGE="$(mktemp -d /tmp/adeptpro-install.XXXXXX)"
+  chmod 700 "$STAGE"
+  for part in update-podkop-from-remnawave.sh update-podkop-from-remnawave.guard.sh podkop-all-lists-guard.sh install-tailscale-direct-access.sh adeptpro-watch.sh adeptpro-runtime-state.sh adeptpro-runtime-state.init adeptpro-postboot.sh adeptpro-postboot.init; do
+    fetch "$BASE_URL/scripts/$part" "$STAGE/$part"
+    sh -n "$STAGE/$part"
+  done
+  expected_bundle='@ROUTER_BUNDLE_SHA256@'
+  actual_bundle=$(cd "$STAGE" && LC_ALL=C sha256sum ./*.sh ./*.init | LC_ALL=C sort | sha256sum | awk '{print $1}')
+  [ "$actual_bundle" = "$expected_bundle" ] || { err "Unpublished or inconsistent script bundle"; exit 1; }
+  cp "$STAGE/update-podkop-from-remnawave.sh" "$STAGE/updater"
+  grep -q '^# ADEPT_VALIDATOR_V1$' "$STAGE/updater" || { err "Mixed mirror release"; exit 1; }
+  sh -n "$STAGE/updater"
+  printf "SUB_URL='%s'\n" "$SUB_URL" > "$STAGE/subscription.conf"
+  ADEPT_CANDIDATE="$STAGE/subscription.conf" ADEPT_VALIDATE="$STAGE/validated" sh "$STAGE/updater"
+  [ -s "$STAGE/validated" ] || exit 1
+}
 
-  if is_dry_run; then
-    echo "[DRY_RUN] podkop global_check"
-    return 0
-  fi
-
-  if ! command -v podkop >/dev/null 2>&1; then
-    err "podkop command is missing; global_check cannot run."
-    exit 1
-  fi
-
-  if podkop global_check; then
-    echo "[OK] podkop global_check passed."
+check_install_target() {
+  is_dry_run && return 0
+  if [ -f /etc/config/podkop ]; then
+    ROUTER_PROFILE=preserve
   else
-    err "podkop global_check failed."
+    ROUTER_PROFILE=new
+  fi
+  export ROUTER_PROFILE
+  if [ -x /etc/init.d/podkop ] && [ -f /etc/config/podkop ] && [ "${ALLOW_PINNED_REINSTALL:-0}" != 1 ]; then
+    UPDATE_PODKOP=0
+  fi
+  if [ "$(uci -q get network.wan.proto)" != dhcp ] || [ "$(uci -q get network.wan.device)" != wan ]; then
+    err "This pilot supports a DHCP uplink on device wan only"
     exit 1
+  fi
+  if ip -4 route show dev wan | awk '/scope link/{print $1}' | grep -Fxq "$(ip -4 route show dev br-lan | awk '/scope link/{print $1;exit}')"; then
+    err "Overlapping LAN and WAN subnet"
+    exit 1
+  fi
+  if [ -x /usr/sbin/danil-guard ] || [ -x /etc/init.d/podkop-failopen ]; then
+    err "Existing watchdog detected. Use a reviewed migration, never run two controllers."
+    exit 1
+  fi
+  [ -z "$(uci changes podkop)" ] && [ -z "$(uci changes dhcp)" ] || exit 1
+  case "$(uci -q get 'dhcp.@dnsmasq[0].server' || :)" in
+    ''|127.0.0.42) ;;
+    *) err "Custom DNS profile requires migration"; exit 1;;
+  esac
+  case "$(uci -q get 'dhcp.@dnsmasq[0].resolvfile' || :)" in
+    ''|/tmp/resolv.conf.d/resolv.conf.auto) ;;
+    *) err "Unsupported WAN resolver profile"; exit 1;;
+  esac
+  if ! awk -F: '$1=="root" && length($2)>0 {ok=1} END{exit !ok}' /etc/shadow; then
+    [ -t 0 ] || { err "Set root password from a terminal before provisioning"; exit 1; }
+    echo "Set a private router admin password locally"
+    passwd root || exit 1
   fi
 }
 
@@ -1518,11 +1554,8 @@ final_report() {
     singbox_final="missing"
   fi
 
-  if [ "$BOOTSTRAP_WARNINGS" = "1" ]; then
-    log_line "[SUCCESS] Bootstrap completed successfully with warnings."
-  else
-    log_line "[SUCCESS] Bootstrap completed successfully."
-  fi
+  log_line "INSTALL_PHASE=REBOOT_PENDING"
+  log_line "After reboot: /usr/libexec/adeptpro-watch.sh status"
   log_line ""
   log_line "Router name input: $ROUTER_NAME_INPUT"
   log_line "Router name: $ROUTER_NAME_SAFE"
@@ -1554,7 +1587,7 @@ final_report() {
     warn "A stale sing-box process was killed."
   fi
 
-  log_line "CRITICAL_BOOTSTRAP=PASS"
+  log_line "ROUTER_ACCEPTANCE=PENDING"
   log_line "POSTBOOT_TTYD=PENDING"
   log_line "[SECURITY] WAN ports were not opened."
 }
@@ -1576,6 +1609,7 @@ reboot_requirement() {
   fi
 }
 
+STAGE=''
 trap 'on_exit $?' EXIT
 validate_env
 require_root_openwrt
@@ -1583,9 +1617,15 @@ init_logging
 pkg_detect
 prompt_startup_inputs
 validate_env
+check_install_target
 preflight
 make_backup
 install_dependencies
+if ! is_dry_run; then
+  exec 7>/var/lock/adeptpro-bootstrap.lock
+  flock -n 7 || { err "Another install in progress"; exit 1; }
+fi
+stage_subscription
 prepare_podkop_if_required
 configure_openwrt_hostname
 setup_tailscale
@@ -1594,7 +1634,14 @@ ensure_dont_touch_dhcp
 if write_subscription_config; then
   install_updater_and_cron
   run_subscription_update
-  run_podkop_global_check
+  if ! is_dry_run; then
+    cp "$STAGE/subscription.conf" "$CONF.new"
+    chmod 600 "$CONF.new"
+    mv -f "$CONF.new" "$CONF"
+  fi
+else
+  err "No validated subscription"
+  exit 1
 fi
 install_runtime_state_handler
 install_postboot_ttyd_oneshot
