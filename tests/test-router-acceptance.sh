@@ -135,3 +135,15 @@ probe_members
 tags=main-1-out
 if probe_members; then exit 1; fi
 echo DYNAMIC_GROUP_OK
+# A preserved existing install must not cause set -e to abort the wizard.
+sed -n '/^prepare_podkop_if_required() {/,/^}/p' scripts/bootstrap-openwrt-router.sh | sed "s|/etc/config/podkop|$tmp/existing|g" > "$tmp/prepare"
+. "$tmp/prepare"
+touch "$tmp/existing"
+prepare_podkop_from_mirror(){ echo fetched > "$tmp/fetched"; }
+UPDATE_PODKOP=0
+prepare_podkop_if_required
+[ ! -e "$tmp/fetched" ]
+UPDATE_PODKOP=1
+prepare_podkop_if_required
+[ -s "$tmp/fetched" ]
+echo REPEAT_INSTALL_OK

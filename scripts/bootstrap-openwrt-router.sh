@@ -386,6 +386,19 @@ load_existing_sub_url() {
   return 0
 }
 
+private_input() {
+  if [ -t 0 ]; then
+    saved_tty=$(stty -g) || return 1
+    trap 'stty "$saved_tty"; exit 1' INT TERM HUP
+    stty -echo || return 1
+  fi
+  IFS= read -r private_value || private_value=''
+  if [ -t 0 ]; then
+    stty "$saved_tty"
+    trap - INT TERM HUP
+    printf '\n' >&2
+  fi
+}
 prompt_startup_inputs() {
   if [ "$INTERACTIVE" != "1" ]; then
     info "INTERACTIVE=0. Using environment variables only."
@@ -437,7 +450,7 @@ prompt_startup_inputs() {
   else
     print_tailscale_key_prompt
     printf '%s' "Enter Tailscale auth key / Введите Tailscale auth key: "
-    IFS= read TAILSCALE_AUTHKEY || TAILSCALE_AUTHKEY=""
+    private_input; TAILSCALE_AUTHKEY=$private_value; unset private_value
     if [ -n "$TAILSCALE_AUTHKEY" ]; then
       TAILSCALE_AUTH_MODE="entered-key"
     else
@@ -453,7 +466,7 @@ prompt_startup_inputs() {
     sub_attempt=1
     while [ "$sub_attempt" -le 3 ]; do
       printf '%s' "Enter Remnawave subscription URL / Введите ссылку на подписку Remnawave: "
-      IFS= read SUB_URL || SUB_URL=""
+      private_input; SUB_URL=$private_value; unset private_value
 
       if [ -z "$SUB_URL" ]; then
         if load_existing_sub_url; then
@@ -1159,7 +1172,7 @@ install_podkop_from_mirror() {
 
 prepare_podkop_if_required() {
   if [ -f /etc/config/podkop ] || [ -x /etc/init.d/podkop ]; then
-    [ "$UPDATE_PODKOP" = '1' ] && prepare_podkop_from_mirror
+    if [ "$UPDATE_PODKOP" = 1 ]; then prepare_podkop_from_mirror; fi
   else
     case "$INSTALL_PODKOP" in auto|1) prepare_podkop_from_mirror ;; esac
   fi
