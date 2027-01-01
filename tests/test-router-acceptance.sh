@@ -94,7 +94,7 @@ mock sing-box 'exit 0'
 mock tailscale 'if [ "$1" = status ]; then echo "{}"; else echo 100.64.0.1; fi'
 mock jsonfilter 'if [ "$4" = "@.BackendState" ]; then echo Running; else echo true; fi'
 mock logger 'exit 0'
-mock uci 'echo config'
+mock uci '[ "$1" = changes ] || echo config'
 mock podkop 'echo "❌ test failed"'
 export PATH="$tmp:$PATH"
 echo "CONFIG_HASH=$(echo config | sha256sum | cut -d' ' -f1)" > "$tmp/pending-runtime-reload"
@@ -104,6 +104,13 @@ mock podkop 'echo "✅ OK"'
 echo wrong > "$tmp/boot-marker"
 if sh "$tmp/runtime" check; then exit 1; fi
 cp "$tmp/pending-runtime-reload" "$tmp/boot-marker"
+mock uci '[ "$1" = changes ] || echo changed'
+rc=0
+sh "$tmp/runtime" check || rc=$?
+[ "$rc" = 3 ] && [ ! -e "$tmp/last-applied-runtime" ] || exit 1
+cmp "$tmp/boot-marker" "$tmp/pending-runtime-reload"
+mock uci '[ "$1" = changes ] || echo config'
+echo MARKER_DRIFT_PRESERVED
 sh "$tmp/runtime" check
 [ -s "$tmp/last-applied-runtime" ]
 echo BOOT_GATE_OK

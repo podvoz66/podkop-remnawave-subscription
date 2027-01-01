@@ -126,7 +126,13 @@ tick() {
     if [ ! -f "$dir/checked" ]; then
       if /usr/libexec/adeptpro-runtime-state.sh check; then
         touch "$dir/checked"
-      else event VALIDATION_PENDING; return; fi
+      else
+        case "$?" in
+          3) event PROXY_OK_CONFIG_DRIFT;;
+          *) event VALIDATION_PENDING;;
+        esac
+        return
+      fi
     fi
     if [ -f "$app/pending-runtime-reload" ]; then event UPDATE_PENDING; else event ROUTER_CHECKS_OK; fi
     return
