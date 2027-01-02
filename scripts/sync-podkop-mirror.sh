@@ -239,6 +239,12 @@ for asset_name in "${EXPECTED_ASSETS[@]}"; do
   fi
   size="$(stat -c '%s' "$destination")"
   relative_path="$package_manager/$architecture/$asset_name"
+  # The root /openwrt/v1/manifest.json is also public. Its paths must resolve
+  # relative to that root, while Bootstrap continues to use the versioned URL.
+  public_alias="$stage_root/openwrt/v1/$relative_path"
+  mkdir -p "$(dirname "$public_alias")"
+  cp -p "$destination" "$public_alias"
+  cmp -s "$destination" "$public_alias" || die "Public root package alias mismatch: $asset_name"
   files_json="$(jq -c \
     --arg name "$asset_name" \
     --arg sha256 "$sha256" \
